@@ -60,9 +60,11 @@ function render(st) {
   $('new_sp').textContent = fmtT(st.new_sp);
 
   const dec = $('decision');
-  dec.textContent = decisionLabel(st.decision);
+  const kind = (st.decision || '').split(':')[0];
+  const simulated = st.dry_run && (kind === 'write' || kind === 'release');
+  dec.textContent = (simulated ? 'Simulato: ' : '') + decisionLabel(st.decision);
   dec.title = st.decision || '';
-  dec.className = 'badge ' + (st.decision || '').split(':')[0];
+  dec.className = 'badge ' + (simulated ? 'simulated' : kind);
   $('dry_run').hidden = !st.dry_run;
   $('error').hidden = !st.error;
   $('error').textContent = st.error ? `${st.error_type}: ${st.error}` : '';
