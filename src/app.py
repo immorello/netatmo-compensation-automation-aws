@@ -287,23 +287,34 @@ def find_home(homesdata: dict, home_id: str) -> dict:
 
 
 def selected_schedule(home: dict) -> Optional[dict]:
-    for sched in home.get("schedules", []):
+    for sched in home.get("schedules") or []:
+        # Netatmo occasionally returns malformed entries: ignore anything that is not an object.
+        if not isinstance(sched, dict):
+            continue
         # Homes can have several schedule types (therm, cooling, event...).
         if sched.get("selected") and sched.get("type", "therm") == "therm":
             return sched
     return None
 
 
+def _timetable(sched: dict) -> list:
+    """Valid timetable entries, sorted by m_offset."""
+    slots = [t for t in sched.get("timetable") or []
+             if isinstance(t, dict) and isinstance(t.get("m_offset"), (int, float))]
+    return sorted(slots, key=lambda t: t["m_offset"])
+
+
 def _zone_room_temp(sched: dict, zone_id, room_id: str) -> Optional[float]:
-    zone = next((z for z in sched.get("zones", []) if z.get("id") == zone_id), None)
+    zone = next((z for z in sched.get("zones") or [] if isinstance(z, dict) and z.get("id") == zone_id),
+                None)
     if zone is None:
         return None
-    for room in zone.get("rooms", []):
-        if str(room.get("id")) == room_id and room.get("therm_setpoint_temperature") is not None:
+    for room in zone.get("rooms") or []:
+        if isinstance(room, dict) and str(room.get("id")) == room_id and room.get("therm_setpoint_temperature") is not None:
             return float(room["therm_setpoint_temperature"])
     # Older schedules expose per-room temperatures as rooms_temp[].
-    for room in zone.get("rooms_temp", []):
-        if str(room.get("room_id")) == room_id and room.get("temp") is not None:
+    for room in zone.get("rooms_temp") or []:
+        if isinstance(room, dict) and str(room.get("room_id")) == room_id and room.get("temp") is not None:
             return float(room["temp"])
     return None
 
@@ -317,10 +328,10 @@ def scheduled_setpoint(home: dict, room_id: str, now_utc: datetime) -> Optional[
     Sunday's - is still active.
     """
     sched = selected_schedule(home)
-    if not sched or not sched.get("timetable"):
+    slots = _timetable(sched) if sched else []
+    if not slots:
         return None
     now_min = minutes_since_monday(now_utc, home["timezone"])
-    slots = sorted(sched["timetable"], key=lambda s: s["m_offset"])
     active = None
     for slot in slots:
         if slot["m_offset"] <= now_min:
@@ -338,11 +349,12 @@ def upcoming_setpoint(home: dict, room_id: str, now_utc: datetime, minutes: int)
     if minutes <= 0:
         return None
     sched = selected_schedule(home)
-    if not sched or not sched.get("timetable"):
+    slots = _timetable(sched) if sched else []
+    if not slots:
         return None
     now_min = minutes_since_monday(now_utc, home["timezone"])
     temps = []
-    for slot in sched["timetable"]:
+    for slot in slots:
         delta = (slot["m_offset"] - now_min) % MINUTES_PER_WEEK
         if 0 < delta <= minutes:
             t = _zone_room_temp(sched, slot["zone_id"], room_id)
@@ -431,13 +443,15 @@ def schedule_summary(home: dict) -> Optional[dict]:
         return None
     names = {str(r.get("id")): r.get("name") or str(r.get("id")) for r in home.get("rooms", [])}
     zones = []
-    for z in sched.get("zones", []):
+    for z in sched.get("zones") or []:
+        if not isinstance(z, dict):
+            continue
         temps = {}
-        for r in z.get("rooms", []):
-            if r.get("therm_setpoint_temperature") is not None:
+        for r in z.get("rooms") or []:
+            if isinstance(r, dict) and r.get("therm_setpoint_temperature") is not None:
                 temps[names.get(str(r.get("id")), str(r.get("id")))] = r["therm_setpoint_temperature"]
-        for r in z.get("rooms_temp", []):
-            if r.get("temp") is not None:
+        for r in z.get("rooms_temp") or []:
+            if isinstance(r, dict) and r.get("temp") is not None:
                 temps.setdefault(names.get(str(r.get("room_id")), str(r.get("room_id"))), r["temp"])
         zones.append({"id": z.get("id"), "name": z.get("name"), "type": z.get("type"), "rooms": temps})
     return {
@@ -447,8 +461,7 @@ def schedule_summary(home: dict) -> Optional[dict]:
         "hg_temp": sched.get("hg_temp"),
         "away_temp": sched.get("away_temp"),
         "zones": zones,
-        "timetable": sorted(({"zone_id": t.get("zone_id"), "m_offset": t.get("m_offset")}
-                             for t in sched.get("timetable", [])), key=lambda t: t["m_offset"]),
+        "timetable": [{"zone_id": t.get("zone_id"), "m_offset": t["m_offset"]} for t in _timetable(sched)],
     }
 
 
@@ -559,7 +572,7 @@ def decide(cfg: Config, *, home_mode: Optional[str], room: dict, state: dict,
     new_sp = clamp(round_half(base + offset), SP_MIN, SP_MAX)
     log["new_sp"] = new_sp
 
-    if offset < RELEASE_OFFSET_THRESHOLD:
+    if abs(offset) < RELEASE_OFFSET_THRESHOLD:
         if ours:
             return Decision("release", new_sp=None)
         # Room already follows the schedule: a manual at target+0 would be pointless.
@@ -600,9 +613,13 @@ def run(cfg: Config, store: SsmStore, api: NetatmoClient, now: Optional[datetime
     stations = api.getstationsdata(cfg.station_device_id)
 
     room = find_room_status(status, cfg.room_id)
-    log.update(heating_overview(home, status))
-    log["rooms"] = rooms_overview(home, status, cfg.room_id)
-    log["schedule"] = schedule_summary(home)  # popped before logging, saved to S3 separately
+    # Diagnostics for the log/dashboard: never allowed to break the compensation.
+    try:
+        log.update(heating_overview(home, status))
+        log["rooms"] = rooms_overview(home, status, cfg.room_id)
+        log["schedule"] = schedule_summary(home)  # popped before logging, saved to S3 separately
+    except Exception as exc:
+        log["diagnostics_error"] = f"{type(exc).__name__}: {exc}"
     log["heating_power_request"] = room.get("heating_power_request")
     home_mode = home.get("therm_mode") or status.get("body", {}).get("home", {}).get("therm_mode")
     target = scheduled_setpoint(home, cfg.room_id, now)

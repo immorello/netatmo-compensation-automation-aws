@@ -40,9 +40,15 @@ itself. When it is mounted close to a heat source:
 3. the valve thinks the target is already reached and **closes too early**;
 4. the room stays colder than scheduled.
 
+The opposite can happen too. When the radiator is cold, for example at night,
+a valve in a recess under a window can read **lower** than the room. It then
+keeps asking for heat, and turns the boiler on for the whole house, while the
+room is already above the scheduled temperature.
+
 The calibration in the Netatmo app ("True Temperature") applies a fixed offset.
-Here, however, the offset varies a lot: it is large when the radiator is hot
-and almost zero when it is cold. A dynamic correction is needed.
+Here, however, the offset varies a lot and can even change sign: it is large
+when the radiator is hot and small or negative when it is cold. A dynamic
+correction is needed.
 
 ## How it works
 
@@ -52,19 +58,31 @@ Every 10 minutes the function:
    and the active heating schedule;
 2. computes the offset and the corrected setpoint:
    ```
-   offset = clamp(T_valve − T_station, MinOffset, MaxOffset)    # default 0…3 °C
+   offset = clamp(T_valve − T_station, MinOffset, MaxOffset)    # e.g. −1.5…3 °C
    new_sp = clamp(round_to_0.5(base + offset), 7, 30)
    ```
    where `base` is the scheduled target, or a higher one when pre-heating for
    the next slot (see [Anticipation](#anticipation));
 3. sets a **manual** setpoint of `new_sp` on the valve, valid for **40 minutes**,
    and renews it on every run while it is needed;
-4. puts the room back on the schedule once the offset disappears.
+4. puts the room back on the schedule once the offset disappears (less than
+   0.25 °C either way).
 
 Example: the schedule asks for 20 °C, the valve reads 22.4 °C and the station
 20.1 °C. The offset is 2.3, so the function sets 22.5 °C on the valve. The
 valve keeps heating until the room, as measured by the station, really is
 around 20 °C.
+
+With a negative `MinOffset` the correction also works downwards. Example: at
+night the schedule asks for 18 °C, the valve reads 18.0 °C and the station
+19.1 °C. The offset is −1.1, so the function sets 17.0 °C and the valve stops
+asking for heat. With `MinOffset=0` (the default) the function only ever
+corrects upwards.
+
+**Netatmo "True Temperature".** It can stay enabled. The function measures the
+offset on the temperature the valve reports, which is already calibrated, so
+the two corrections do not add up: the compensation just has less left to
+correct. If the function stops, the valve keeps its calibration.
 
 ### Anticipation
 
@@ -208,7 +226,23 @@ Alternatively, copy `samconfig.example.toml` to `samconfig.toml`, fill it in
 and run `sam build && sam deploy`.
 
 If you entered an email address, confirm the subscription from the AWS message
-("Subscription Confirmation").
+("AWS Notification - Subscription Confirmation"); check the spam folder if you
+do not see it. AWS deletes subscriptions that are not confirmed within 3 days:
+without confirmation the alarm still fires, but no email is sent.
+
+Every alarm email contains an "unsubscribe" link that works without logging in.
+Some browsers and mail security scanners open links automatically, which can
+remove the subscription. Check from time to time that it is still there:
+
+```bash
+aws sns list-subscriptions-by-topic --topic-arn <AlarmTopicArn from the stack outputs> --profile <your-profile>
+```
+
+An empty list means the subscription is gone. To get a new confirmation email,
+change `AlarmEmail` (or remove and re-add the `AlarmEmailSubscription`
+resource) and deploy again. To prevent unauthenticated unsubscribes, do not
+click the confirmation link: take the `Token` value from it and confirm with
+`aws sns confirm-subscription --topic-arn <arn> --token <token> --authenticate-on-unsubscribe true`.
 
 ### 6. Check the dry run for 1–2 days
 
@@ -237,15 +271,20 @@ If you enabled the dashboard, it is easier to check there.
 
 ### 7. Go live
 
-In `samconfig.toml` change `DryRun=true` to `DryRun=false`, then:
+In `samconfig.toml` change `DryRun=true` to `DryRun=false`. If the dry run
+showed the valve reading lower than the station while the room was already
+warm (typically at night), also add a negative `MinOffset`, for example
+`MinOffset=-1.5`. Then:
 
 ```bash
 sam build && sam deploy
 ```
 
 From now on the function really writes to the valve. In the Netatmo app you
-will see the room in "manual" mode with a temperature slightly above the
-scheduled one: that is the expected behaviour.
+will see the room in "manual" mode, with a temperature slightly above the
+scheduled one when the radiator is hot and, with a negative `MinOffset`,
+slightly below it when the valve reads too low. That is the expected
+behaviour.
 
 ## Dashboard
 
@@ -341,7 +380,7 @@ Set them in `samconfig.toml` (`parameter_overrides`) or during the guided deploy
 | `StationDeviceId` | — | MAC address of the main weather station |
 | `IndoorModuleId` | empty | additional indoor module (NAModule4); empty = main station |
 | `MaxOffset` | `3.0` | maximum correction in °C |
-| `MinOffset` | `0.0` | minimum correction; with 0 it never corrects downwards |
+| `MinOffset` | `0.0` | minimum correction; 0 = only correct upwards, a negative value (e.g. `-1.5`) also lowers the setpoint when the valve reads lower than the room |
 | `Hysteresis` | `0.5` | minimum setpoint change that justifies a new write |
 | `ManualDurationMinutes` | `40` | duration of the manual setpoint, i.e. the maximum time before the fail-safe kicks in |
 | `RenewBeforeMinutes` | `15` | renew the manual setpoint when fewer than N minutes are left |
@@ -400,6 +439,8 @@ The tests make no network calls and cover:
 - offset, rounding, hysteresis and expiry renewal;
 - detection of manual setpoints set by the user;
 - the skip conditions (home not in schedule mode, stale station reading…);
+- negative offsets, anticipation and look-ahead across the Sunday → Monday wrap;
+- malformed Netatmo responses (unexpected entries in schedules, timetables and zones);
 - refresh token rotation, with the new token saved before any other call;
 - dry run, retries, no secrets in the logs, dashboard data and requests.
 
@@ -418,10 +459,20 @@ To validate the template: `sam validate --lint`.
 - **Heat request and boiler.** By raising the setpoint, the compensated valve
   requests heat for longer. If the boiler is controlled by the Netatmo
   thermostat, it stays on longer, and rooms without a valve (for example the
-  thermostat's room) get a little warmer.
+  thermostat's room) get a little warmer. With a negative `MinOffset` the
+  opposite also happens: the valve stops turning the boiler on when the room is
+  already warm.
+- **When the radiator is already at full power.** If the valve is already
+  requesting 100% and the room still does not reach the target, the limit is
+  the radiator or the boiler; raising the setpoint cannot help.
 - **Netatmo API.** Field names were checked against real responses. The active
   heating schedule (type `therm`) is used. Each call has a 10 s timeout and a
-  single retry on 5xx and network errors.
+  single retry on 5xx and network errors. Netatmo returns temporary errors
+  (HTTP 503, timeouts, responses missing the room) in a few percent of runs.
+  Such a run writes nothing and the next one carries on; the alarm only fires
+  after 30 minutes of consecutive failures. Unexpected entries in the responses
+  are ignored, and the data collected only for logs and dashboard can never
+  stop the compensation.
 - **Recognising "our" manual setpoint.** The function compares the room's
   setpoint and expiry with the last write saved in `/state` (tolerances
   ±0.05 °C and ±90 s).

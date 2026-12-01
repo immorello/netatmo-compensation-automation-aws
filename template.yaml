@@ -170,10 +170,17 @@ Resources:
   AlarmTopic:
     Type: AWS::SNS::Topic
     Condition: HasAlarmEmail
+
+  # Separate resource (not the topic's inline Subscription): CloudFormation
+  # tracks it on its own, so an unconfirmed subscription that AWS deleted is
+  # recreated when this resource is replaced. Confirm the email AWS sends.
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
     Properties:
-      Subscription:
-        - Protocol: email
-          Endpoint: !Ref AlarmEmail
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
 
   ErrorsAlarm:
     Type: AWS::CloudWatch::Alarm

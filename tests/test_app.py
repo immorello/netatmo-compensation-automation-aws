@@ -438,3 +438,43 @@ class TestAnticipation:
         assert log["base_reason"] == "schedule"
         assert "upcoming_target" in log and "anticipating" in log
         assert all("anticipating" in r for r in log["rooms"])
+
+
+# --------------------------------------------------------------------------- #
+# Robustness against malformed Netatmo responses (seen in production 2026-11-18)
+# --------------------------------------------------------------------------- #
+class TestMalformedSchedules:
+    def test_string_entries_in_schedules_are_ignored(self, home):
+        home["schedules"].insert(0, "garbage")
+        assert app.selected_schedule(home)["id"] == "therm1"
+        assert app.scheduled_setpoint(home, ROOM_ID, rome(2026, 11, 16, 10, 0)) == 20.0
+        assert app.schedule_summary(home)["name"] == "Inverno"
+
+    def test_junk_in_timetable_and_zones(self, home):
+        sched = app.selected_schedule(home)
+        sched["timetable"].append("x")
+        sched["timetable"].append({"zone_id": 0})  # no m_offset
+        sched["zones"].append("y")
+        sched["zones"][0]["rooms"].append("z")
+        assert app.scheduled_setpoint(home, ROOM_ID, rome(2026, 11, 16, 10, 0)) == 20.0
+        assert app.upcoming_setpoint(home, ROOM_ID, rome(2026, 11, 16, 6, 30), 60) == 20.0
+        assert len(app.schedule_summary(home)["timetable"]) == 15
+
+    def test_diagnostics_failure_does_not_stop_the_run(self, monday_10, monkeypatch):
+        def boom(*a, **k):
+            raise ValueError("bad diag")
+        monkeypatch.setattr(app, "rooms_overview", boom)
+        _, _, http, go = make_run(monday_10)
+        log = go()
+        assert log["decision"] == "write" and http.posts
+        assert log["diagnostics_error"] == "ValueError: bad diag"
+
+
+def test_negative_offset_release_and_negligible():
+    cfg = make_config(min_offset=-2.0)
+    # valve 0.1 below the station: |offset| < 0.25 -> negligible, not a write
+    d, log = run_decide(cfg, room_status=room(therm_measured_temperature=20.4), t_module=20.5)
+    assert d.label == "skip:offset_negligible"
+    # valve 1.0 below the station: correct downwards
+    d, log = run_decide(cfg, room_status=room(therm_measured_temperature=19.5), t_module=20.5)
+    assert d.action == "write" and d.new_sp == 19.0
