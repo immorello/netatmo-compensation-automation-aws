@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -208,6 +208,51 @@ class TestDecide:
         assert d.label == "skip:valve_unreachable"
 
 
+class TestOpenWindow:
+    def test_open_window_skips(self):
+        d, log = run_decide(room_status=room(open_window=True))
+        assert d.label == "skip:open_window"
+        assert log["open_window"] is True
+
+    def test_our_manual_is_not_renewed_or_released(self):
+        end = NOW + 5 * 60
+        state = {"last_setpoint": 21.5, "last_endtime": end}
+        for t_valve in (22.0, 20.6):  # would renew / would release
+            r = room(therm_setpoint_mode="manual", therm_setpoint_temperature=21.5,
+                     therm_setpoint_end_time=end, therm_measured_temperature=t_valve,
+                     open_window=True)
+            assert run_decide(room_status=r, state=state)[0].label == "skip:open_window"
+
+    def test_user_override_still_reported(self):
+        r = room(therm_setpoint_mode="manual", therm_setpoint_temperature=23.0,
+                 therm_setpoint_end_time=NOW + 7200, open_window=True)
+        assert run_decide(room_status=r)[0].label == "skip:user_override"
+
+    def test_pause_after_closing(self):
+        d, log = run_decide(state={"window_open_ts": NOW - 59 * 60})
+        assert d.label == "skip:window_settling"
+        assert log["window_pause_remaining_min"] == 1.0
+        assert run_decide(state={"window_open_ts": NOW - 60 * 60})[0].action == "write"
+
+    def test_zero_pause_only_skips_while_open(self):
+        cfg = make_config(window_pause_minutes=0)
+        assert run_decide(cfg, state={"window_open_ts": NOW})[0].action == "write"
+        assert run_decide(cfg, room_status=room(open_window=True))[0].label == "skip:open_window"
+
+    @pytest.mark.parametrize("seen", [None, "junk", True, NOW + 600])
+    def test_invalid_timestamp_is_ignored(self, seen):
+        assert run_decide(state={"window_open_ts": seen})[0].action == "write"
+
+    @pytest.mark.parametrize("value", [None, False])
+    def test_missing_or_closed_window_changes_nothing(self, value):
+        assert run_decide(room_status=room(open_window=value))[0].action == "write"
+
+    def test_config_from_env(self):
+        env = {"HOME_ID": "h", "ROOM_ID": "r", "STATION_DEVICE_ID": "s"}
+        assert app.Config.from_env(env).window_pause_minutes == 60
+        assert app.Config.from_env({**env, "WINDOW_PAUSE_MINUTES": "30"}).window_pause_minutes == 30
+
+
 # --------------------------------------------------------------------------- #
 # Reference reading
 # --------------------------------------------------------------------------- #
@@ -302,6 +347,35 @@ class TestRun:
         assert go()["decision"] == "release"
         assert http.posts == [{"home_id": HOME_ID, "room_id": ROOM_ID, "mode": "home"}]
         assert json.loads(ssm.params["/netatmo-trv/state"])["last_setpoint"] is None
+
+    def test_open_window_then_pause_then_write(self, monday_10):
+        start = rome(2026, 11, 16, 10, 0)
+        r = monday_10["homestatus"]["body"]["home"]["rooms"][0]
+        mods = monday_10["getstationsdata"]["body"]["devices"][0]["modules"]
+        old = {"last_setpoint": 21.0, "last_endtime": 123}
+
+        def step(minutes, is_open, state):
+            now = start + timedelta(minutes=minutes)
+            r["open_window"] = is_open
+            for m in mods:
+                m["dashboard_data"]["time_utc"] = int(now.timestamp()) - 60
+            _, ssm, http, go = make_run(monday_10, state=state, now=now)
+            return go()["decision"], http.posts, json.loads(ssm.params["/netatmo-trv/state"])
+
+        decision, posts, state = step(0, True, old)
+        assert (decision, posts) == ("skip:open_window", [])
+        assert state == {**old, "window_open_ts": int(start.timestamp())}
+        decision, posts, state = step(10, False, state)
+        assert (decision, posts) == ("skip:window_settling", [])
+        decision, posts, state = step(60, False, state)
+        assert decision == "write" and len(posts) == 1
+        assert "window_open_ts" not in state
+
+    def test_open_window_dry_run_saves_no_state(self, monday_10):
+        monday_10["homestatus"]["body"]["home"]["rooms"][0]["open_window"] = True
+        _, ssm, http, go = make_run(monday_10, cfg=make_config(dry_run=True))
+        assert go()["decision"] == "skip:open_window"
+        assert http.posts == [] and "/netatmo-trv/state" not in ssm.params
 
     def test_retry_once_on_5xx(self, monday_10):
         _, _, http, go = make_run(monday_10)

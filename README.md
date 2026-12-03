@@ -109,6 +109,10 @@ The function also **leaves the valve alone** when:
 - the home is not in schedule mode (away, frost guard, off);
 - you changed the temperature yourself from the app or on the valve: your manual setpoint is respected until it expires;
 - the room is in boost mode;
+- Netatmo detects an open window in the room, and for `WindowPauseMinutes`
+  (default 60) after it was last detected: the valve and the station cool down
+  and recover at different speeds, so the offset is unreliable. A compensated
+  setpoint already active is not renewed and expires by itself;
 - the weather station reading is stale (older than 30 minutes) or missing;
 - any Netatmo API call fails.
 
@@ -386,6 +390,7 @@ Set them in `samconfig.toml` (`parameter_overrides`) or during the guided deploy
 | `RenewBeforeMinutes` | `15` | renew the manual setpoint when fewer than N minutes are left |
 | `MaxSensorAgeMinutes` | `30` | station readings older than this are ignored |
 | `AnticipationMinutes` | `60` | while in the compensated manual mode, use a warmer upcoming slot this many minutes early (0 = off) |
+| `WindowPauseMinutes` | `60` | leave the valve alone for this many minutes after an open window was last detected (0 = only while it is open) |
 | `DryRun` | `true` | `true` = observe and log without writing to the valve |
 | `ParameterPrefix` | `/netatmo-trv` | prefix of the SSM parameters |
 | `AlarmEmail` | empty | email for the alarm; empty = no alarm |
@@ -438,7 +443,7 @@ The tests make no network calls and cover:
   daylight saving time changes in Europe/Rome;
 - offset, rounding, hysteresis and expiry renewal;
 - detection of manual setpoints set by the user;
-- the skip conditions (home not in schedule mode, stale station reading…);
+- the skip conditions (home not in schedule mode, stale station reading, open window…);
 - negative offsets, anticipation and look-ahead across the Sunday → Monday wrap;
 - malformed Netatmo responses (unexpected entries in schedules, timetables and zones);
 - refresh token rotation, with the new token saved before any other call;
@@ -456,6 +461,9 @@ To validate the template: `sam validate --lint`.
 - **Anticipation is approximated.** Netatmo's own pre-heating adapts to how
   fast each room warms up. While the room is in the compensated manual mode it
   is replaced by a fixed look-ahead window (`AnticipationMinutes`).
+- **Open windows.** Detection is Netatmo's own and happens on the valve: a short
+  or distant airing can go unnoticed. In dry run no state is saved, so the pause
+  after closing is not simulated, only the one while the window is open.
 - **Heat request and boiler.** By raising the setpoint, the compensated valve
   requests heat for longer. If the boiler is controlled by the Netatmo
   thermostat, it stays on longer, and rooms without a valve (for example the

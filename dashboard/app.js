@@ -17,6 +17,8 @@ const DECISIONS = {
   'skip:user_override': 'Manuale impostato da te: rispettato',
   'skip:module_stale': 'Dato stazione troppo vecchio',
   'skip:module_missing': 'Dato stazione mancante',
+  'skip:open_window': 'Finestra aperta: in pausa',
+  'skip:window_settling': 'Finestra chiusa da poco: attendo temperature stabili',
   'skip:valve_unreachable': 'Valvola non raggiungibile',
   'skip:no_scheduled_setpoint': 'Nessun setpoint nel programma',
 };

@@ -53,6 +53,7 @@ class Config:
     renew_before_minutes: int = 15
     max_sensor_age_minutes: int = 30
     anticipation_minutes: int = 60
+    window_pause_minutes: int = 60
     dry_run: bool = True
     parameter_prefix: str = "/netatmo-trv"
 
@@ -71,6 +72,7 @@ class Config:
             renew_before_minutes=int(e.get("RENEW_BEFORE_MINUTES", "15")),
             max_sensor_age_minutes=int(e.get("MAX_SENSOR_AGE_MINUTES", "30")),
             anticipation_minutes=int(e.get("ANTICIPATION_MINUTES", "60")),
+            window_pause_minutes=int(e.get("WINDOW_PAUSE_MINUTES", "60")),
             # Anything other than an explicit "false" keeps dry run on.
             dry_run=e.get("DRY_RUN", "true").strip().lower() != "false",
             parameter_prefix=e.get("PARAMETER_PREFIX", "/netatmo-trv").rstrip("/"),
@@ -495,6 +497,14 @@ def is_our_manual(room: dict, state: dict) -> bool:
             and abs(int(end) - int(last_end)) <= ENDTIME_MATCH_TOLERANCE_S)
 
 
+def minutes_since_window(state: dict, now_ts: int) -> Optional[float]:
+    """Minutes since a run last saw the window open, None if never (or invalid)."""
+    seen = state.get("window_open_ts")
+    if not isinstance(seen, (int, float)) or isinstance(seen, bool) or seen > now_ts:
+        return None
+    return (now_ts - seen) / 60.0
+
+
 @dataclass
 class Decision:
     action: str  # "write" | "release" | "skip"
@@ -537,7 +547,8 @@ def decide(cfg: Config, *, home_mode: Optional[str], room: dict, state: dict,
     current_sp = room.get("therm_setpoint_temperature")
     log.update(t_valve=t_valve, t_module=t_module, room_mode=room_mode,
                current_sp=current_sp, target=target, home_mode=home_mode,
-               anticipating=room.get("anticipating"), upcoming_target=upcoming)
+               anticipating=room.get("anticipating"), upcoming_target=upcoming,
+               open_window=room.get("open_window"))
 
     if home_mode != "schedule":
         return Decision("skip", f"home_mode_{home_mode}")
@@ -559,6 +570,16 @@ def decide(cfg: Config, *, home_mode: Optional[str], room: dict, state: dict,
     if room_mode not in ("manual", "schedule", "home"):
         # max (boost), off, hg, away at room level: someone else's choice.
         return Decision("skip", f"room_mode_{room_mode}")
+
+    # Airing the room cools the valve and the station at different speeds, so the
+    # offset is meaningless until they settle. Send nothing: Netatmo pauses the
+    # heating by itself, and a manual of ours simply expires.
+    if room.get("open_window") is True:
+        return Decision("skip", "open_window")
+    since_window = minutes_since_window(state, now_ts)
+    if since_window is not None and since_window < cfg.window_pause_minutes:
+        log["window_pause_remaining_min"] = round(cfg.window_pause_minutes - since_window, 1)
+        return Decision("skip", "window_settling")
 
     if target is None:
         return Decision("skip", "no_scheduled_setpoint")
@@ -635,6 +656,10 @@ def run(cfg: Config, store: SsmStore, api: NetatmoClient, now: Optional[datetime
 
     # 3. Writes (skipped in dry run).
     if not cfg.dry_run:
+        if room.get("open_window") is True:
+            # Keep the rest of the state: it identifies our manual. Later writes may
+            # drop this timestamp, because they only happen once the pause is over.
+            store.put_state({**state, "window_open_ts": now_ts})
         if decision.action == "write":
             api.set_room_manual(cfg.home_id, cfg.room_id, decision.new_sp, decision.endtime)
             store.put_state({"last_setpoint": decision.new_sp, "last_endtime": decision.endtime,
