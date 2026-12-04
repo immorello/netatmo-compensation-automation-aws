@@ -253,6 +253,91 @@ class TestOpenWindow:
         assert app.Config.from_env({**env, "WINDOW_PAUSE_MINUTES": "30"}).window_pause_minutes == 30
 
 
+class TestOffsetSmoothing:
+    def test_average_of_recent_runs(self):
+        samples = [[NOW - 1200, -0.3], [NOW - 600, -0.8]]
+        avg, kept = app.smooth_offset(samples, NOW, -0.7, 3)
+        assert avg == pytest.approx(-0.6)
+        assert kept == [[NOW - 1200, -0.3], [NOW - 600, -0.8], [NOW, -0.7]]
+
+    def test_old_junk_and_extra_samples_are_dropped(self):
+        samples = [[NOW - 1801, 5.0], "junk", [NOW - 1500, -1.0], [NOW - 1200, -0.5],
+                   [NOW - 600, 0.0], [True, 1.0], [NOW + 60, 9.0], [NOW - 300, "x"]]
+        avg, kept = app.smooth_offset(samples, NOW, -0.5, 3)
+        assert kept == [[NOW - 1200, -0.5], [NOW - 600, 0.0], [NOW, -0.5]]
+        assert avg == pytest.approx(-1 / 3)
+
+    def test_gap_falls_back_to_raw(self):
+        assert app.smooth_offset([[NOW - 3600, 2.0]], NOW, -0.4, 3) == (-0.4, [[NOW, -0.4]])
+        assert app.smooth_offset(None, NOW, 1.2, 3) == (1.2, [[NOW, 1.2]])
+
+    def test_decide_uses_the_average(self):
+        state = {"offset_samples": [[NOW - 1200, -0.3], [NOW - 600, -0.8]]}
+        d, log = run_decide(make_config(min_offset=-2.5), target=19.0, t_module=18.7,
+                            room_status=room(therm_measured_temperature=18.0,
+                                               therm_setpoint_temperature=19.0), state=state)
+        assert log["raw_offset"] == -0.7 and log["offset"] == -0.6 and log["offset_runs"] == 3
+        assert d.new_sp == 18.5  # 19 - 0.6 = 18.4
+        assert d.offset_samples[-1] == [NOW, -0.7]
+
+    def test_bogus_reading_is_ignored(self):
+        # A 5 °C glitch among normal offsets around -0.5 does not move the setpoint.
+        avg, _ = app.smooth_offset([[NOW - 1200, -0.5], [NOW - 600, 4.5]], NOW, -0.7, 3)
+        assert avg == pytest.approx(-0.6)
+        avg, _ = app.smooth_offset([[NOW - 1200, -0.5], [NOW - 600, -0.7]], NOW, 4.6, 3)
+        assert avg == pytest.approx(-0.6)
+
+    def test_two_disagreeing_readings_skip(self):
+        state = {"offset_samples": [[NOW - 600, -0.5]]}
+        d, log = run_decide(state=state, t_module=17.0)  # raw 22.0 - 17.0 = 5.0
+        assert d.label == "skip:offset_unstable"
+        assert d.offset_samples == [[NOW - 600, -0.5], [NOW, 5.0]]
+        # next run: the third reading settles it, the glitch is outvoted
+        state = {"offset_samples": d.offset_samples}
+        d, log = run_decide(make_config(min_offset=-2.5), state=state, t_module=22.4)
+        assert d.label != "skip:offset_unstable"
+        assert log["offset"] == pytest.approx(-0.45)
+
+    def test_real_step_is_followed_after_two_runs(self):
+        avg, kept = app.smooth_offset([[NOW - 1200, 1.3], [NOW - 600, 1.3]], NOW, -0.2, 3)
+        assert avg == pytest.approx(1.3)  # one new reading is not enough
+        avg, _ = app.smooth_offset(kept[1:], NOW + 600, -0.1, 3)
+        assert avg == pytest.approx(-0.15)  # two agree: the step is accepted
+
+    @pytest.mark.parametrize("t_valve,t_module", [(5.0 - 0.1, 18.0), (19.0, 4.0), (40.0, 19.0), (19.0, 36.0)])
+    def test_implausible_readings_skip(self, t_valve, t_module):
+        d, _ = run_decide(room_status=room(therm_measured_temperature=t_valve), t_module=t_module)
+        assert d.label == "skip:implausible_reading"
+
+    def test_single_run_disables_smoothing(self):
+        state = {"offset_samples": [[NOW - 600, 3.0]]}
+        d, log = run_decide(make_config(offset_smoothing_runs=1), state=state)
+        assert log["offset"] == 1.5 and "raw_offset" not in log
+        assert d.offset_samples is None
+
+    def test_valve_steps_no_longer_flip_the_setpoint(self):
+        """Valve alternating 18.0 / 18.5 with the room steady at 18.7 (seen on 4/12)."""
+        cfg = make_config(min_offset=-2.5)
+        state, sp, labels, sps = {}, 19.0, [], []
+        for i, t_valve in enumerate([18.0, 18.5, 18.0, 18.5, 18.0, 18.5, 18.0]):
+            now = NOW + i * 600
+            end = state.get("last_endtime", now + 1800)
+            mode = "manual" if "last_setpoint" in state else "schedule"
+            r = room(therm_measured_temperature=t_valve, therm_setpoint_mode=mode,
+                     therm_setpoint_temperature=sp, therm_setpoint_end_time=end)
+            log = {}
+            d = app.decide(cfg, home_mode="schedule", room=r, state=state, target=19.0,
+                           t_module=18.7, module_time=now - 60, now_ts=now, log=log)
+            labels.append(d.label)
+            if d.action == "write":
+                sp = d.new_sp
+                sps.append(sp)
+                state = {**state, "last_setpoint": sp, "last_endtime": d.endtime}
+            state["offset_samples"] = d.offset_samples
+        assert labels[0] == "write" and "release" not in labels
+        assert set(sps) == {18.5}  # writes are only endtime renewals, never a new value
+
+
 # --------------------------------------------------------------------------- #
 # Reference reading
 # --------------------------------------------------------------------------- #
@@ -370,6 +455,41 @@ class TestRun:
         decision, posts, state = step(60, False, state)
         assert decision == "write" and len(posts) == 1
         assert "window_open_ts" not in state
+
+    def test_samples_saved_on_every_live_run(self, monday_10):
+        now = rome(2026, 11, 16, 10, 0)
+        end = int(now.timestamp()) + 1800
+        r = monday_10["homestatus"]["body"]["home"]["rooms"][0]
+        r.update(therm_setpoint_mode="manual", therm_setpoint_temperature=22.5,
+                 therm_setpoint_end_time=end)
+        _, ssm, http, go = make_run(monday_10, state={"last_setpoint": 22.5, "last_endtime": end})
+        assert go()["decision"] == "skip:within_hysteresis"
+        state = json.loads(ssm.params["/netatmo-trv/state"])
+        assert state["last_setpoint"] == 22.5 and state["last_endtime"] == end
+        assert state["offset_samples"] == [[int(now.timestamp()), 2.3]]
+        assert http.posts == []
+
+    def test_sample_save_failure_is_only_a_warning(self, monday_10, monkeypatch):
+        now = rome(2026, 11, 16, 10, 0)
+        end = int(now.timestamp()) + 1800
+        r = monday_10["homestatus"]["body"]["home"]["rooms"][0]
+        r.update(therm_setpoint_mode="manual", therm_setpoint_temperature=22.5,
+                 therm_setpoint_end_time=end)
+        _, _, _, go = make_run(monday_10, state={"last_setpoint": 22.5, "last_endtime": end})
+
+        def boom(self, state):
+            raise RuntimeError("throttled")
+        monkeypatch.setattr(app.SsmStore, "put_state", boom)
+        log = go()
+        assert log["decision"] == "skip:within_hysteresis"
+        assert "throttled" in log["state_warning"]
+
+    def test_open_window_clears_samples(self, monday_10):
+        monday_10["homestatus"]["body"]["home"]["rooms"][0]["open_window"] = True
+        now = int(rome(2026, 11, 16, 10, 0).timestamp())
+        _, ssm, _, go = make_run(monday_10, state={"offset_samples": [[now - 600, 1.0]]})
+        assert go()["decision"] == "skip:open_window"
+        assert json.loads(ssm.params["/netatmo-trv/state"]) == {"window_open_ts": now}
 
     def test_open_window_dry_run_saves_no_state(self, monday_10):
         monday_10["homestatus"]["body"]["home"]["rooms"][0]["open_window"] = True

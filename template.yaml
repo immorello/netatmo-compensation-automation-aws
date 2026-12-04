@@ -49,6 +49,12 @@ Parameters:
     Default: 60
     MinValue: 0
     Description: While in our manual setpoint, start using a higher upcoming slot this many minutes early (0 = off)
+  OffsetSmoothingRuns:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 6
+    Description: Average the valve-station offset over this many consecutive runs (1 = off)
   WindowPauseMinutes:
     Type: Number
     Default: 60
@@ -113,6 +119,7 @@ Resources:
           MAX_SENSOR_AGE_MINUTES: !Ref MaxSensorAgeMinutes
           ANTICIPATION_MINUTES: !Ref AnticipationMinutes
           WINDOW_PAUSE_MINUTES: !Ref WindowPauseMinutes
+          OFFSET_SMOOTHING_RUNS: !Ref OffsetSmoothingRuns
           DRY_RUN: !Ref DryRun
           PARAMETER_PREFIX: !Ref ParameterPrefix
           DASHBOARD_BUCKET: !If [HasDashboard, !Ref DashboardBucket, ""]

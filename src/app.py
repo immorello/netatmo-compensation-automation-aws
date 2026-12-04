@@ -35,6 +35,10 @@ SP_MATCH_TOLERANCE = 0.05
 ENDTIME_MATCH_TOLERANCE_S = 90
 
 MINUTES_PER_WEEK = 7 * 24 * 60
+RUN_INTERVAL_S = 600  # EventBridge schedule: one run every 10 minutes
+OUTLIER_C = 1.0  # offsets further than this from the median of recent runs are ignored
+PLAUSIBLE_MIN_C = 5.0  # room readings outside this range are treated as glitches
+PLAUSIBLE_MAX_C = 35.0
 
 
 # --------------------------------------------------------------------------- #
@@ -54,6 +58,7 @@ class Config:
     max_sensor_age_minutes: int = 30
     anticipation_minutes: int = 60
     window_pause_minutes: int = 60
+    offset_smoothing_runs: int = 3
     dry_run: bool = True
     parameter_prefix: str = "/netatmo-trv"
 
@@ -73,6 +78,7 @@ class Config:
             max_sensor_age_minutes=int(e.get("MAX_SENSOR_AGE_MINUTES", "30")),
             anticipation_minutes=int(e.get("ANTICIPATION_MINUTES", "60")),
             window_pause_minutes=int(e.get("WINDOW_PAUSE_MINUTES", "60")),
+            offset_smoothing_runs=max(1, int(e.get("OFFSET_SMOOTHING_RUNS", "3"))),
             # Anything other than an explicit "false" keeps dry run on.
             dry_run=e.get("DRY_RUN", "true").strip().lower() != "false",
             parameter_prefix=e.get("PARAMETER_PREFIX", "/netatmo-trv").rstrip("/"),
@@ -505,12 +511,50 @@ def minutes_since_window(state: dict, now_ts: int) -> Optional[float]:
     return (now_ts - seen) / 60.0
 
 
+def robust_mean(values: list) -> Optional[float]:
+    """Mean of the values within OUTLIER_C of their median; None if none qualifies.
+
+    A plain median would follow the valve's 0.5 °C steps (18.0, 18.5, 18.0 ->
+    median flips), a plain mean would be dragged by a single bogus reading.
+    With two values that disagree there is no way to tell which one is wrong.
+    """
+    ordered = sorted(values)
+    n = len(ordered)
+    median = ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2
+    kept = [v for v in values if abs(v - median) <= OUTLIER_C]
+    return sum(kept) / len(kept) if kept else None
+
+
+def smooth_offset(samples, now_ts: int, raw: float, runs: int) -> tuple:
+    """Combine ``raw`` with the offsets of the previous ``runs - 1`` runs.
+
+    The valve reports its temperature in 0.5 °C steps, so the raw offset jumps
+    back and forth between two values; averaging a few runs keeps the setpoint
+    still, and the robust mean ignores a single bogus reading. Only samples from
+    the last ``runs - 1`` run intervals (plus a 5-minute margin) count, so after
+    a gap the raw offset is used again.
+    Returns (offset or None if the readings disagree, samples to keep incl. the current one).
+    """
+    max_age = (runs - 1) * RUN_INTERVAL_S + RUN_INTERVAL_S // 2
+    valid = []
+    for item in samples if isinstance(samples, list) else []:
+        if (isinstance(item, (list, tuple)) and len(item) == 2
+                and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in item)
+                and 0 < now_ts - item[0] <= max_age):
+            valid.append([int(item[0]), float(item[1])])
+    valid.sort()
+    kept = valid[-(runs - 1):] if runs > 1 else []
+    kept.append([now_ts, round(float(raw), 2)])
+    return robust_mean([v for _, v in kept]), kept
+
+
 @dataclass
 class Decision:
     action: str  # "write" | "release" | "skip"
     reason: str = ""
     new_sp: Optional[float] = None
     endtime: Optional[int] = None
+    offset_samples: Optional[list] = None  # to persist in the state, None = unchanged
 
     @property
     def label(self) -> str:
@@ -562,6 +606,9 @@ def decide(cfg: Config, *, home_mode: Optional[str], room: dict, state: dict,
 
     if t_valve is None or room.get("reachable") is False:
         return Decision("skip", "valve_unreachable")
+    if not all(PLAUSIBLE_MIN_C <= float(t) <= PLAUSIBLE_MAX_C for t in (t_valve, t_module)):
+        # A glitch in the cloud data: send nothing, a manual of ours simply expires.
+        return Decision("skip", "implausible_reading")
 
     ours = is_our_manual(room, state)
     log["ours"] = ours
@@ -588,27 +635,42 @@ def decide(cfg: Config, *, home_mode: Optional[str], room: dict, state: dict,
                                           current_sp=current_sp, upcoming=upcoming)
     log.update(base=base, base_reason=base_reason)
 
-    offset = clamp(float(t_valve) - float(t_module), cfg.min_offset, cfg.max_offset)
+    raw = float(t_valve) - float(t_module)
+    samples = None
+    if cfg.offset_smoothing_runs > 1:
+        raw_avg, samples = smooth_offset(state.get("offset_samples"), now_ts, raw,
+                                         cfg.offset_smoothing_runs)
+        log.update(raw_offset=round(raw, 2), offset_runs=len(samples))
+        if raw_avg is None:
+            # Two very different readings in a row: wait for a third one.
+            return Decision("skip", "offset_unstable", offset_samples=samples)
+    else:
+        raw_avg = raw
+    offset = clamp(raw_avg, cfg.min_offset, cfg.max_offset)
     log["offset"] = round(offset, 2)
     new_sp = clamp(round_half(base + offset), SP_MIN, SP_MAX)
     log["new_sp"] = new_sp
 
+    def done(decision: Decision) -> Decision:
+        decision.offset_samples = samples
+        return decision
+
     if abs(offset) < RELEASE_OFFSET_THRESHOLD:
         if ours:
-            return Decision("release", new_sp=None)
+            return done(Decision("release", new_sp=None))
         # Room already follows the schedule: a manual at target+0 would be pointless.
-        return Decision("skip", "offset_negligible", new_sp=new_sp)
+        return done(Decision("skip", "offset_negligible", new_sp=new_sp))
 
     endtime = now_ts + cfg.manual_duration_minutes * 60
     if not ours:
-        return Decision("write", new_sp=new_sp, endtime=endtime)
+        return done(Decision("write", new_sp=new_sp, endtime=endtime))
     if current_sp is None or abs(new_sp - float(current_sp)) >= cfg.hysteresis:
-        return Decision("write", new_sp=new_sp, endtime=endtime)
+        return done(Decision("write", new_sp=new_sp, endtime=endtime))
     remaining_s = int(room.get("therm_setpoint_end_time") or 0) - now_ts
     log["endtime_remaining_min"] = round(remaining_s / 60.0, 1)
     if remaining_s < cfg.renew_before_minutes * 60:
-        return Decision("write", new_sp=new_sp, endtime=endtime)
-    return Decision("skip", "within_hysteresis", new_sp=new_sp)
+        return done(Decision("write", new_sp=new_sp, endtime=endtime))
+    return done(Decision("skip", "within_hysteresis", new_sp=new_sp))
 
 
 # --------------------------------------------------------------------------- #
@@ -656,18 +718,35 @@ def run(cfg: Config, store: SsmStore, api: NetatmoClient, now: Optional[datetime
 
     # 3. Writes (skipped in dry run).
     if not cfg.dry_run:
-        if room.get("open_window") is True:
-            # Keep the rest of the state: it identifies our manual. Later writes may
-            # drop this timestamp, because they only happen once the pause is over.
-            store.put_state({**state, "window_open_ts": now_ts})
+        # The state is always merged, never replaced: last_setpoint/last_endtime
+        # identify our manual, offset_samples feed the smoothing.
+        new_state = None
         if decision.action == "write":
             api.set_room_manual(cfg.home_id, cfg.room_id, decision.new_sp, decision.endtime)
-            store.put_state({"last_setpoint": decision.new_sp, "last_endtime": decision.endtime,
-                             "last_write_utc": now.isoformat()})
+            new_state = {**state, "last_setpoint": decision.new_sp,
+                         "last_endtime": decision.endtime, "last_write_utc": now.isoformat()}
+            new_state.pop("last_action", None)
         elif decision.action == "release":
             api.release_room(cfg.home_id, cfg.room_id)
-            store.put_state({"last_setpoint": None, "last_endtime": None,
-                             "last_write_utc": now.isoformat(), "last_action": "release"})
+            new_state = {**state, "last_setpoint": None, "last_endtime": None,
+                         "last_write_utc": now.isoformat(), "last_action": "release"}
+        if new_state is not None:
+            # Writes only happen once a window pause is over.
+            new_state.pop("window_open_ts", None)
+        elif room.get("open_window") is True:
+            # Airing makes the collected offsets meaningless: start again afterwards.
+            new_state = {k: v for k, v in state.items() if k != "offset_samples"}
+            new_state["window_open_ts"] = now_ts
+        if new_state is not None:
+            if decision.offset_samples is not None:
+                new_state["offset_samples"] = decision.offset_samples
+            store.put_state(new_state)
+        elif decision.offset_samples is not None:
+            # Only the smoothing samples changed: losing them is harmless.
+            try:
+                store.put_state({**state, "offset_samples": decision.offset_samples})
+            except Exception as exc:
+                log["state_warning"] = f"{type(exc).__name__}: {exc}"
     if decision.endtime:
         log["endtime"] = decision.endtime
     return log

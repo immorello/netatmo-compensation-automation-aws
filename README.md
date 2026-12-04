@@ -62,7 +62,12 @@ Every 10 minutes the function:
    new_sp = clamp(round_to_0.5(base + offset), 7, 30)
    ```
    where `base` is the scheduled target, or a higher one when pre-heating for
-   the next slot (see [Anticipation](#anticipation));
+   the next slot (see [Anticipation](#anticipation)). The offset is averaged
+   over the last `OffsetSmoothingRuns` runs (default 3, about 20 minutes): the
+   valve reports its temperature in 0.5 °C steps, and without averaging the
+   setpoint would flip back and forth between two values. Readings more than
+   1 °C away from the median of those runs are ignored, so a single bogus value
+   from the cloud does not move the setpoint;
 3. sets a **manual** setpoint of `new_sp` on the valve, valid for **40 minutes**,
    and renews it on every run while it is needed;
 4. puts the room back on the schedule once the offset disappears (less than
@@ -114,6 +119,8 @@ The function also **leaves the valve alone** when:
   and recover at different speeds, so the offset is unreliable. A compensated
   setpoint already active is not renewed and expires by itself;
 - the weather station reading is stale (older than 30 minutes) or missing;
+- a reading is implausible (outside 5–35 °C), or the last two offsets differ so
+  much that it is not clear which one is right;
 - any Netatmo API call fails.
 
 ### Architecture
@@ -370,6 +377,9 @@ itself on the next run.
 | `skip:room_mode_<m>` | the room is in boost or another mode |
 | `skip:module_stale` / `skip:module_missing` | the station reading is stale or missing |
 | `skip:valve_unreachable` | the valve is not responding |
+| `skip:open_window` / `skip:window_settling` | a window is open, or was closed less than `WindowPauseMinutes` ago |
+| `skip:offset_unstable` | the last two offsets disagree by more than 2 °C: waiting for a third reading |
+| `skip:implausible_reading` | the station or valve reading is outside 5–35 °C |
 | `skip:no_scheduled_setpoint` | the schedule has no temperature for the room |
 | `error` | error: nothing is written and the alarm counts the failure |
 
@@ -390,6 +400,7 @@ Set them in `samconfig.toml` (`parameter_overrides`) or during the guided deploy
 | `RenewBeforeMinutes` | `15` | renew the manual setpoint when fewer than N minutes are left |
 | `MaxSensorAgeMinutes` | `30` | station readings older than this are ignored |
 | `AnticipationMinutes` | `60` | while in the compensated manual mode, use a warmer upcoming slot this many minutes early (0 = off) |
+| `OffsetSmoothingRuns` | `3` | average the offset over this many consecutive runs; 1 = use the latest reading only |
 | `WindowPauseMinutes` | `60` | leave the valve alone for this many minutes after an open window was last detected (0 = only while it is open) |
 | `DryRun` | `true` | `true` = observe and log without writing to the valve |
 | `ParameterPrefix` | `/netatmo-trv` | prefix of the SSM parameters |
@@ -441,7 +452,7 @@ python3 -m venv .venv
 The tests make no network calls and cover:
 - the schedule slot computation: start of the week, Sunday → Monday wrap-around,
   daylight saving time changes in Europe/Rome;
-- offset, rounding, hysteresis and expiry renewal;
+- offset, smoothing, rounding, hysteresis and expiry renewal;
 - detection of manual setpoints set by the user;
 - the skip conditions (home not in schedule mode, stale station reading, open window…);
 - negative offsets, anticipation and look-ahead across the Sunday → Monday wrap;
@@ -463,7 +474,8 @@ To validate the template: `sam validate --lint`.
   is replaced by a fixed look-ahead window (`AnticipationMinutes`).
 - **Open windows.** Detection is Netatmo's own and happens on the valve: a short
   or distant airing can go unnoticed. In dry run no state is saved, so the pause
-  after closing is not simulated, only the one while the window is open.
+  after closing is not simulated, only the one while the window is open. For
+  the same reason the offset is not smoothed in dry run.
 - **Heat request and boiler.** By raising the setpoint, the compensated valve
   requests heat for longer. If the boiler is controlled by the Netatmo
   thermostat, it stays on longer, and rooms without a valve (for example the

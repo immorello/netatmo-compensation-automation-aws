@@ -19,6 +19,8 @@ const DECISIONS = {
   'skip:module_missing': 'Dato stazione mancante',
   'skip:open_window': 'Finestra aperta: in pausa',
   'skip:window_settling': 'Finestra chiusa da poco: attendo temperature stabili',
+  'skip:offset_unstable': 'Letture discordanti: attendo la prossima',
+  'skip:implausible_reading': 'Lettura anomala: ignorata',
   'skip:valve_unreachable': 'Valvola non raggiungibile',
   'skip:no_scheduled_setpoint': 'Nessun setpoint nel programma',
 };
