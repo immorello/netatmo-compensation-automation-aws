@@ -338,6 +338,86 @@ class TestOffsetSmoothing:
         assert set(sps) == {18.5}  # writes are only endtime renewals, never a new value
 
 
+class TestFlowAdvice:
+    TZ = "Europe/Rome"
+
+    def adv(self, state, t=None, at=None, cfg=None, minimum=None, date_min=None, age=60):
+        at = at or rome(2026, 12, 5, 7, 10)
+        ts = int(at.timestamp())
+        outdoor = None if t is None else {"t": t, "min": minimum, "date_min": date_min,
+                                          "time_utc": ts - age}
+        log = {}
+        updates, msg = app.flow_advice(cfg or make_config(), state, outdoor, at, self.TZ, log)
+        return updates, msg, log
+
+    def test_night_minimum_is_tracked(self):
+        u, msg, _ = self.adv({}, t=-1.0, at=rome(2026, 12, 5, 3, 0))
+        assert u == {"outdoor_night": {"date": "2026-12-05", "min": -1.0}} and msg is None
+        state = u
+        assert self.adv(state, t=-0.5, at=rome(2026, 12, 5, 4, 0))[0] == {}
+        u, _, _ = self.adv(state, t=-2.0, at=rome(2026, 12, 5, 5, 0))
+        assert u["outdoor_night"]["min"] == -2.0
+
+    def test_stale_or_missing_reading_is_ignored(self):
+        assert self.adv({}, t=-5.0, at=rome(2026, 12, 5, 3, 0), age=7200)[0] == {}
+        assert self.adv({}, t=None, at=rome(2026, 12, 5, 3, 0))[0] == {}
+        assert self.adv({}, t=None) == ({}, None, {})
+
+    def test_morning_records_the_night(self):
+        state = {"outdoor_night": {"date": "2026-12-05", "min": -2.0}}
+        five_am = int(rome(2026, 12, 5, 5, 0).timestamp())
+        u, msg, log = self.adv(state, t=1.0, minimum=-2.4, date_min=five_am)
+        assert u["outdoor_nights"] == {"2026-12-05": -2.4}
+        assert u["outdoor_night"] is None and msg is None  # one night is not enough
+        assert log["outdoor_night_min"] == -2.4
+
+    def test_yesterdays_netatmo_minimum_is_ignored(self):
+        yesterday = int(rome(2026, 12, 4, 23, 0).timestamp())
+        u, _, _ = self.adv({}, t=1.0, minimum=-9.0, date_min=yesterday)
+        assert u == {}  # no usable value for last night: retry later
+
+    def test_cold_nights_advise_raising_once(self):
+        state = {"outdoor_nights": {"2026-12-04": -1.5},
+                 "outdoor_night": {"date": "2026-12-05", "min": -3.1}}
+        u, msg, _ = self.adv(state, t=0.0)
+        assert u["flow_advice"] == "high"
+        subject, body = msg
+        assert "60" in subject and "04/12 -1.5" in body and "05/12 -3.1" in body
+        # next morning, still cold: same advice, no new email
+        state = {"outdoor_nights": u["outdoor_nights"], "flow_advice": "high",
+                 "outdoor_night": {"date": "2026-12-06", "min": -2.0}}
+        u, msg, log = self.adv(state, t=0.0, at=rome(2026, 12, 6, 7, 10))
+        assert msg is None and "flow_advice" not in u and log["flow_advice"] == "high"
+
+    def test_mild_nights_advise_lowering(self):
+        state = {"flow_advice": "high", "outdoor_nights": {"2026-12-04": 4.0},
+                 "outdoor_night": {"date": "2026-12-05", "min": 3.5}}
+        u, msg, _ = self.adv(state, t=6.0)
+        assert u["flow_advice"] == "low" and "55" in msg[0]
+
+    def test_mixed_or_missing_nights_change_nothing(self):
+        mixed = {"outdoor_nights": {"2026-12-04": -1.0}, "outdoor_night": {"date": "2026-12-05", "min": 1.5}}
+        u, msg, _ = self.adv(mixed, t=2.0)
+        assert msg is None and "flow_advice" not in u
+        gap = {"outdoor_nights": {"2026-12-03": -4.0}, "outdoor_night": {"date": "2026-12-05", "min": -4.0}}
+        assert self.adv(gap, t=-1.0)[1] is None
+
+    def test_already_recorded_today(self):
+        assert self.adv({"outdoor_nights": {"2026-12-05": -3.0}}, t=-1.0) == ({}, None, {"outdoor_t": -1.0})
+
+    def test_disabled_with_outdoor_probe(self):
+        state = {"outdoor_nights": {"2026-12-04": -1.5},
+                 "outdoor_night": {"date": "2026-12-05", "min": -3.1}}
+        assert self.adv(state, t=0.0, cfg=make_config(outdoor_probe=True)) == ({}, None, {})
+
+    def test_config_from_env(self):
+        env = {"HOME_ID": "h", "ROOM_ID": "r", "STATION_DEVICE_ID": "s"}
+        cfg = app.Config.from_env(env)
+        assert (cfg.outdoor_probe, cfg.flow_cold_night_c, cfg.flow_mild_night_c, cfg.flow_advice_nights) == (False, 0.0, 3.0, 2)
+        cfg = app.Config.from_env({**env, "OUTDOOR_PROBE": "true", "FLOW_ADVICE_NIGHTS": "3"})
+        assert cfg.outdoor_probe is True and cfg.flow_advice_nights == 3
+
+
 # --------------------------------------------------------------------------- #
 # Reference reading
 # --------------------------------------------------------------------------- #
@@ -490,6 +570,59 @@ class TestRun:
         _, ssm, _, go = make_run(monday_10, state={"offset_samples": [[now - 600, 1.0]]})
         assert go()["decision"] == "skip:open_window"
         assert json.loads(ssm.params["/netatmo-trv/state"]) == {"window_open_ts": now}
+
+    COLD = {"outdoor_nights": {"2026-11-15": -2.0},
+            "outdoor_night": {"date": "2026-11-16", "min": -1.5}}
+
+    def test_flow_advice_email_sent_once(self, monday_10):
+        sent = []
+        _, ssm, _, go = make_run(monday_10, state=dict(self.COLD))
+        cfg = make_config()
+        api_run = lambda st: app.run(cfg, app.SsmStore(ssm, cfg), app.NetatmoClient(
+            http=FakeHttp([], monday_10), sleep=lambda s: None),
+            now=rome(2026, 11, 16, 10, 0), notify=lambda s, b: sent.append(s))
+        log = api_run(None)
+        assert len(sent) == 1 and log["flow_advice_sent"] == sent[0]
+        state = json.loads(ssm.params["/netatmo-trv/state"])
+        assert state["flow_advice"] == "high" and "outdoor_night" not in state
+        assert state["last_setpoint"] == 22.5  # the compensation still ran and saved its state
+        api_run(None)
+        assert len(sent) == 1  # no second email
+
+    def test_flow_advice_dry_run_only_logs(self, monday_10):
+        _, ssm, _, _ = make_run(monday_10)
+        cfg = make_config(dry_run=True)
+        sent = []
+        ssm.params["/netatmo-trv/state"] = json.dumps(self.COLD)
+        log = app.run(cfg, app.SsmStore(ssm, cfg), app.NetatmoClient(
+            http=FakeHttp([], monday_10), sleep=lambda s: None),
+            now=rome(2026, 11, 16, 10, 0), notify=lambda s, b: sent.append(s))
+        assert sent == [] and "60" in log["flow_advice_message"]
+        assert json.loads(ssm.params["/netatmo-trv/state"]) == self.COLD
+
+    def test_flow_advice_failed_email_is_retried(self, monday_10):
+        _, ssm, _, _ = make_run(monday_10, state=dict(self.COLD))
+        cfg = make_config()
+
+        def boom(subject, body):
+            raise RuntimeError("sns down")
+        log = app.run(cfg, app.SsmStore(ssm, cfg), app.NetatmoClient(
+            http=FakeHttp([], monday_10), sleep=lambda s: None),
+            now=rome(2026, 11, 16, 10, 0), notify=boom)
+        assert "sns down" in log["flow_advice_error"] and log["decision"] == "write"
+        assert "flow_advice" not in json.loads(ssm.params["/netatmo-trv/state"])
+
+    def test_flow_advice_crash_does_not_stop_the_run(self, monday_10, monkeypatch):
+        monkeypatch.setattr(app, "flow_advice", lambda *a, **k: 1 / 0)
+        _, _, http, go = make_run(monday_10)
+        log = go()
+        assert "ZeroDivisionError" in log["flow_advice_error"] and log["decision"] == "write"
+
+    def test_flow_advice_state_saved_on_skip_runs(self, monday_10):
+        monday_10["homesdata"]["body"]["homes"][0]["therm_mode"] = "away"
+        _, ssm, _, go = make_run(monday_10, state=dict(self.COLD))
+        assert go()["decision"] == "skip:home_mode_away"
+        assert json.loads(ssm.params["/netatmo-trv/state"])["outdoor_nights"]["2026-11-16"] == -1.5
 
     def test_open_window_dry_run_saves_no_state(self, monday_10):
         monday_10["homestatus"]["body"]["home"]["rooms"][0]["open_window"] = True

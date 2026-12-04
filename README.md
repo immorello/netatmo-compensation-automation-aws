@@ -103,6 +103,28 @@ builds on top of that instead of cancelling it:
   function looks ahead: if a warmer slot starts within `AnticipationMinutes`
   (default 60), its temperature is used as the base already.
 
+### Boiler flow temperature advice
+
+If the boiler has no outdoor probe, its heating flow temperature is fixed and
+has to be changed by hand: a bit higher when it is very cold outside, lower
+again when it gets milder. The function can tell you when.
+
+Every night (00:00–07:00) it records the lowest temperature of the weather
+station's outdoor module. After 07:00 it looks at the last `FlowAdviceNights`
+nights (default 2):
+
+- all below `FlowAdviceColdNight` (default 0 °C) → "raise the flow temperature
+  to `FlowTempHigh`" (default 60 °C);
+- all above `FlowAdviceMildNight` (default 3 °C) → "lower it to `FlowTempLow`"
+  (default 55 °C);
+- anything in between keeps the previous advice.
+
+You get an email, on the same address as the alarm, **only when the advice
+changes**. Nothing is sent in dry run (the advice is only logged), without an
+`AlarmEmail`, or with `OutdoorProbe=true`: a boiler with its own outdoor probe
+adjusts the flow temperature by itself. The thresholds are a starting point:
+tune them on your own house.
+
 ### Safety: it switches itself off
 
 The manual setpoint always expires shortly. **If the function stops** (error,
@@ -402,9 +424,14 @@ Set them in `samconfig.toml` (`parameter_overrides`) or during the guided deploy
 | `AnticipationMinutes` | `60` | while in the compensated manual mode, use a warmer upcoming slot this many minutes early (0 = off) |
 | `OffsetSmoothingRuns` | `3` | average the offset over this many consecutive runs; 1 = use the latest reading only |
 | `WindowPauseMinutes` | `60` | leave the valve alone for this many minutes after an open window was last detected (0 = only while it is open) |
+| `OutdoorProbe` | `false` | `true` if the boiler has its own outdoor probe: no flow temperature advice |
+| `FlowAdviceColdNight` | `0` | advise raising the flow temperature when the outdoor night minimum stays below this (°C) |
+| `FlowAdviceMildNight` | `3` | advise lowering it when the night minimum stays above this (°C) |
+| `FlowAdviceNights` | `2` | consecutive nights needed before the advice changes |
+| `FlowTempHigh` / `FlowTempLow` | `60` / `55` | flow temperatures named in the email |
 | `DryRun` | `true` | `true` = observe and log without writing to the valve |
 | `ParameterPrefix` | `/netatmo-trv` | prefix of the SSM parameters |
-| `AlarmEmail` | empty | email for the alarm; empty = no alarm |
+| `AlarmEmail` | empty | email for the alarm and the flow temperature advice; empty = no emails |
 | `DashboardUser` | `admin` | dashboard username |
 | `DashboardPassword` | empty | dashboard password; empty = no dashboard |
 

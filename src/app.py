@@ -19,7 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
@@ -39,6 +39,9 @@ RUN_INTERVAL_S = 600  # EventBridge schedule: one run every 10 minutes
 OUTLIER_C = 1.0  # offsets further than this from the median of recent runs are ignored
 PLAUSIBLE_MIN_C = 5.0  # room readings outside this range are treated as glitches
 PLAUSIBLE_MAX_C = 35.0
+FLOW_ADVICE_HOUR = 7  # local hour after which the night is over and the advice is evaluated
+OUTDOOR_NIGHTS_KEPT = 7
+OUTDOOR_MAX_AGE_S = 3600
 
 
 # --------------------------------------------------------------------------- #
@@ -59,6 +62,12 @@ class Config:
     anticipation_minutes: int = 60
     window_pause_minutes: int = 60
     offset_smoothing_runs: int = 3
+    outdoor_probe: bool = False  # boiler has its own outdoor probe: no flow temperature advice
+    flow_cold_night_c: float = 0.0
+    flow_mild_night_c: float = 3.0
+    flow_advice_nights: int = 2
+    flow_temp_high: float = 60.0
+    flow_temp_low: float = 55.0
     dry_run: bool = True
     parameter_prefix: str = "/netatmo-trv"
 
@@ -79,6 +88,12 @@ class Config:
             anticipation_minutes=int(e.get("ANTICIPATION_MINUTES", "60")),
             window_pause_minutes=int(e.get("WINDOW_PAUSE_MINUTES", "60")),
             offset_smoothing_runs=max(1, int(e.get("OFFSET_SMOOTHING_RUNS", "3"))),
+            outdoor_probe=e.get("OUTDOOR_PROBE", "false").strip().lower() == "true",
+            flow_cold_night_c=float(e.get("FLOW_ADVICE_COLD_NIGHT", "0")),
+            flow_mild_night_c=float(e.get("FLOW_ADVICE_MILD_NIGHT", "3")),
+            flow_advice_nights=max(1, int(e.get("FLOW_ADVICE_NIGHTS", "2"))),
+            flow_temp_high=float(e.get("FLOW_TEMP_HIGH", "60")),
+            flow_temp_low=float(e.get("FLOW_TEMP_LOW", "55")),
             # Anything other than an explicit "false" keeps dry run on.
             dry_run=e.get("DRY_RUN", "true").strip().lower() != "false",
             parameter_prefix=e.get("PARAMETER_PREFIX", "/netatmo-trv").rstrip("/"),
@@ -488,6 +503,103 @@ def reference_reading(stations: dict, device_id: str, module_id: str) -> tuple:
     return None, None
 
 
+def outdoor_reading(stations: dict, device_id: str) -> Optional[dict]:
+    """Latest data of the station's outdoor module (NAModule1), or None."""
+    for dev in stations.get("body", {}).get("devices", []):
+        if dev.get("_id") != device_id:
+            continue
+        for mod in dev.get("modules", []):
+            if mod.get("type") == "NAModule1":
+                dash = mod.get("dashboard_data") or {}
+                return {"t": dash.get("Temperature"), "min": dash.get("min_temp"),
+                        "date_min": dash.get("date_min_temp"), "time_utc": dash.get("time_utc")}
+    return None
+
+
+def _num(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def flow_advice(cfg: Config, state: dict, outdoor: Optional[dict], now_utc: datetime,
+                tz_name: str, log: dict) -> tuple:
+    """Advice on the boiler's heating flow temperature from the night minimum outdoors.
+
+    Night (00:00-07:00 local): track the lowest outdoor reading in the state.
+    First run after 07:00: store that night's minimum (also using Netatmo's own
+    min_temp of the day when available) and compare the last
+    ``flow_advice_nights`` consecutive nights with the thresholds. A message is
+    returned only when the advice changes, so the person gets one email per
+    change, not one per day. Returns (state updates, (subject, body) or None).
+    """
+    if cfg.outdoor_probe:
+        return {}, None
+    local = now_utc.astimezone(ZoneInfo(tz_name))
+    today = local.date()
+    key = today.isoformat()
+    now_ts = int(now_utc.timestamp())
+    fresh = (outdoor is not None and _num(outdoor.get("t")) and _num(outdoor.get("time_utc"))
+             and 0 <= now_ts - outdoor["time_utc"] <= OUTDOOR_MAX_AGE_S
+             and -40 <= outdoor["t"] <= 45)
+    if fresh:
+        log["outdoor_t"] = outdoor["t"]
+    acc = state.get("outdoor_night") if isinstance(state.get("outdoor_night"), dict) else {}
+    acc_min = acc.get("min") if acc.get("date") == key and _num(acc.get("min")) else None
+    updates: dict = {}
+
+    if local.hour < FLOW_ADVICE_HOUR:
+        if fresh and (acc_min is None or outdoor["t"] < acc_min):
+            updates["outdoor_night"] = {"date": key, "min": round(float(outdoor["t"]), 1)}
+        return updates, None
+
+    nights = state.get("outdoor_nights") if isinstance(state.get("outdoor_nights"), dict) else {}
+    if key in nights:
+        return {}, None
+    candidates = [acc_min] if acc_min is not None else []
+    if fresh and _num(outdoor.get("min")) and _num(outdoor.get("date_min")):
+        midnight = datetime(today.year, today.month, today.day, tzinfo=local.tzinfo)
+        if outdoor["date_min"] >= midnight.timestamp() and -40 <= outdoor["min"] <= 45:
+            candidates.append(float(outdoor["min"]))
+    if not candidates:
+        return {}, None  # no usable reading: try again on the next run
+    night_min = round(min(candidates), 1)
+    log["outdoor_night_min"] = night_min
+    nights = {k: v for k, v in nights.items() if _num(v)}
+    nights[key] = night_min
+    nights = dict(sorted(nights.items())[-OUTDOOR_NIGHTS_KEPT:])
+    updates.update(outdoor_nights=nights, outdoor_night=None)
+
+    n = cfg.flow_advice_nights
+    days = [(today - timedelta(days=i)).isoformat() for i in range(n)][::-1]
+    want = None
+    if all(d in nights for d in days):
+        values = [nights[d] for d in days]
+        if all(v < cfg.flow_cold_night_c for v in values):
+            want = "high"
+        elif all(v > cfg.flow_mild_night_c for v in values):
+            want = "low"
+    current = state.get("flow_advice")
+    log["flow_advice"] = want or current
+    if want is None or want == current:
+        return updates, None
+    updates["flow_advice"] = want
+    listed = ", ".join(f"{d[8:10]}/{d[5:7]} {nights[d]:+.1f} °C" for d in days)
+    if want == "high":
+        subject = f"Caldaia: alza la mandata a {cfg.flow_temp_high:g} °C"
+        body = (f"Minime notturne all'esterno delle ultime {n} notti: {listed} "
+                f"(tutte sotto {cfg.flow_cold_night_c:g} °C).\n\n"
+                f"Consiglio: porta la mandata del riscaldamento a {cfg.flow_temp_high:g} °C, "
+                "se non l'hai già fatto.")
+    else:
+        subject = f"Caldaia: puoi riportare la mandata a {cfg.flow_temp_low:g} °C"
+        body = (f"Minime notturne all'esterno delle ultime {n} notti: {listed} "
+                f"(tutte sopra {cfg.flow_mild_night_c:g} °C).\n\n"
+                f"Consiglio: riporta la mandata del riscaldamento a {cfg.flow_temp_low:g} °C, "
+                "se non l'hai già fatto.")
+    body += ("\n\nRiceverai un nuovo avviso solo quando cambia il consiglio. "
+             "Se monti la sonda esterna sulla caldaia, imposta OutdoorProbe=true.")
+    return updates, (subject, body)
+
+
 def is_our_manual(room: dict, state: dict) -> bool:
     if room.get("therm_setpoint_mode") != "manual":
         return False
@@ -676,7 +788,8 @@ def decide(cfg: Config, *, home_mode: Optional[str], room: dict, state: dict,
 # --------------------------------------------------------------------------- #
 # Orchestration
 # --------------------------------------------------------------------------- #
-def run(cfg: Config, store: SsmStore, api: NetatmoClient, now: Optional[datetime] = None) -> dict:
+def run(cfg: Config, store: SsmStore, api: NetatmoClient, now: Optional[datetime] = None,
+        notify: Optional[Callable[[str, str], None]] = None) -> dict:
     now = now or datetime.now(timezone.utc)
     now_ts = int(now.timestamp())
     log: dict = {"dry_run": cfg.dry_run, "home_id": cfg.home_id, "room_id": cfg.room_id,
@@ -709,6 +822,27 @@ def run(cfg: Config, store: SsmStore, api: NetatmoClient, now: Optional[datetime
     upcoming = upcoming_setpoint(home, cfg.room_id, now, cfg.anticipation_minutes)
     t_module, module_time = reference_reading(stations, cfg.station_device_id, cfg.indoor_module_id)
     state = store.get_state()
+
+    # Flow temperature advice: diagnostics only, never allowed to break the compensation.
+    advice_dirty = False
+    try:
+        updates, message = flow_advice(cfg, state, outdoor_reading(stations, cfg.station_device_id),
+                                       now, home.get("timezone") or "Europe/Rome", log)
+        if message:
+            if cfg.dry_run or notify is None:
+                log["flow_advice_message"] = message[0]  # dry run / no topic: log only
+            else:
+                try:
+                    notify(*message)
+                    log["flow_advice_sent"] = message[0]
+                except Exception as exc:
+                    updates.pop("flow_advice", None)  # not sent: try again on the next run
+                    log["flow_advice_error"] = f"{type(exc).__name__}: {exc}"
+        if updates:
+            state = {k: v for k, v in {**state, **updates}.items() if v is not None}
+            advice_dirty = True
+    except Exception as exc:
+        log["flow_advice_error"] = f"{type(exc).__name__}: {exc}"
 
     decision = decide(cfg, home_mode=home_mode, room=room, state=state, target=target,
                       t_module=t_module, module_time=module_time, now_ts=now_ts, log=log,
@@ -745,6 +879,11 @@ def run(cfg: Config, store: SsmStore, api: NetatmoClient, now: Optional[datetime
             # Only the smoothing samples changed: losing them is harmless.
             try:
                 store.put_state({**state, "offset_samples": decision.offset_samples})
+            except Exception as exc:
+                log["state_warning"] = f"{type(exc).__name__}: {exc}"
+        elif advice_dirty:
+            try:
+                store.put_state(state)
             except Exception as exc:
                 log["state_warning"] = f"{type(exc).__name__}: {exc}"
     if decision.endtime:
@@ -810,7 +949,14 @@ def _execute(trigger: str) -> tuple:
     store = SsmStore(boto3.client("ssm"), cfg)
     error: Optional[Exception] = None
     try:
-        record = run(cfg, store, NetatmoClient())
+        topic = os.environ.get("ALERT_TOPIC_ARN", "")
+        notify = None
+        if topic:
+            sns = boto3.client("sns")
+
+            def notify(subject: str, body: str) -> None:
+                sns.publish(TopicArn=topic, Subject=subject[:100], Message=body)
+        record = run(cfg, store, NetatmoClient(), notify=notify)
     except Exception as exc:
         # No write happened past the failing call; the manual setpoint (if any)
         # expires by itself.

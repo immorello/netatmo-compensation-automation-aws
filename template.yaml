@@ -60,6 +60,33 @@ Parameters:
     Default: 60
     MinValue: 0
     Description: Leave the valve alone for this many minutes after an open window was last detected (0 = only while open)
+  OutdoorProbe:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: true if the boiler has its own outdoor probe (weather compensation); disables the flow temperature advice
+  FlowAdviceColdNight:
+    Type: Number
+    Default: 0
+    Description: Advise raising the flow temperature when the outdoor night minimum stays below this (°C)
+  FlowAdviceMildNight:
+    Type: Number
+    Default: 3
+    Description: Advise lowering the flow temperature when the outdoor night minimum stays above this (°C)
+  FlowAdviceNights:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 7
+    Description: Consecutive nights needed before the advice changes
+  FlowTempHigh:
+    Type: Number
+    Default: 60
+    Description: Flow temperature to suggest in cold weather (°C, only used in the message)
+  FlowTempLow:
+    Type: Number
+    Default: 55
+    Description: Flow temperature to suggest in mild weather (°C, only used in the message)
   DryRun:
     Type: String
     Default: "true"
@@ -120,6 +147,13 @@ Resources:
           ANTICIPATION_MINUTES: !Ref AnticipationMinutes
           WINDOW_PAUSE_MINUTES: !Ref WindowPauseMinutes
           OFFSET_SMOOTHING_RUNS: !Ref OffsetSmoothingRuns
+          OUTDOOR_PROBE: !Ref OutdoorProbe
+          FLOW_ADVICE_COLD_NIGHT: !Ref FlowAdviceColdNight
+          FLOW_ADVICE_MILD_NIGHT: !Ref FlowAdviceMildNight
+          FLOW_ADVICE_NIGHTS: !Ref FlowAdviceNights
+          FLOW_TEMP_HIGH: !Ref FlowTempHigh
+          FLOW_TEMP_LOW: !Ref FlowTempLow
+          ALERT_TOPIC_ARN: !If [HasAlarmEmail, !Ref AlarmTopic, ""]
           DRY_RUN: !Ref DryRun
           PARAMETER_PREFIX: !Ref ParameterPrefix
           DASHBOARD_BUCKET: !If [HasDashboard, !Ref DashboardBucket, ""]
@@ -132,6 +166,15 @@ Resources:
                 - ssm:GetParameter
                 - ssm:PutParameter
               Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterPrefix}/*
+        - !If
+          - HasAlarmEmail
+          - Version: "2012-10-17"
+            Statement:
+              - Sid: FlowAdviceEmail
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlarmTopic
+          - !Ref AWS::NoValue
       # SecureString parameters use the AWS managed key aws/ssm: its key policy
       # already allows Encrypt/Decrypt via SSM for principals of this account.
 
